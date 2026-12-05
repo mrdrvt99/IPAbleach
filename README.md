@@ -1,28 +1,31 @@
-# Clean IPA
+# IPAbleach
 
-A GitHub Actions workflow that repairs dylib load-command problems in iOS IPA files, such as duplicate or dangling references that make an app crash at launch after re-signing or tweak injection.
+A GitHub Actions workflow that repairs dylib load-command problems in iOS IPA files: duplicate references and references to files that are no longer in the bundle. These are what make an already-patched app crash at launch after re-signing.
 
-It runs on a GitHub-hosted macOS runner, edits Mach-O load commands directly in pure Python (no third-party dependencies), and uploads a cleaned IPA as a build artifact.
+It runs on a GitHub-hosted macOS runner, edits Mach-O load commands directly in pure Python (no third-party dependencies), and uploads the cleaned IPA as a build artifact.
+
+> [!IMPORTANT]
+> **For pre-patched IPAs only.** Tweaked builds from other sources can contain duplicate or broken dylib references that crash the app after re-signing.
 
 ## Features
 
 - **Report mode** lists every non-system dylib reference and flags duplicates and references to missing files.
 - **Duplicate removal** keeps one reference per dylib.
 - **Dangling reference removal** drops load commands that point to files not present in the bundle.
-- **Pattern stripping** removes references (and optionally the files) matching names or globs you choose.
+- **Pattern stripping** removes references (and the files, if orphaned) matching names or globs you choose.
 - Works on the main executable, app extensions, frameworks and embedded dylibs, including fat binaries.
 - Warns when the main binary is still FairPlay-encrypted.
 - Fails the job if duplicates remain after cleaning.
 
 ## Background
 
-dyld refuses to launch an app whose binary lists the same dylib more than once, and it aborts if a referenced dylib can't be found. Both situations commonly arise when an IPA is patched more than once, when injected files are deleted without removing their load commands, or when a tweak is injected into a build that already contains it. Typical crash-log termination reasons:
+dyld refuses to launch an app whose binary lists the same dylib more than once, and it aborts if a referenced dylib can't be found. Both usually come from an IPA being patched more than once, from injected files being deleted without removing their load commands, or from injecting a tweak into a build that already contains it.
 
-| Termination reason | Meaning | Mode that addresses it |
+| Termination reason in the crash log | Meaning | Mode that addresses it |
 | --- | --- | --- |
 | `duplicate linked dylib '<path>'` | The same dylib appears twice in the load commands | `dedupe` |
 | `Library not loaded: <path>` | A referenced dylib file isn't in the bundle | `auto` |
-| (none, unwanted embedded tweak) | You want specific dylibs gone | `strip` |
+| (no crash, unwanted embedded tweak) | You want specific dylibs gone | `strip` |
 
 ## Not covered
 
@@ -32,14 +35,9 @@ dyld refuses to launch an app whose binary lists the same dylib more than once, 
 
 ## Setup
 
-1. Create a repository (private is recommended if you don't want IPAs or logs public).
-2. Add the workflow file at:
-   ```
-   .github/workflows/clean-ipa.yml
-   ```
-   The folder names must match exactly, and the file must be on the default branch to appear in the Actions tab.
-3. Make sure Actions are enabled under **Settings → Actions → General**.
-4. Go to **Actions → Clean IPA → Run workflow**.
+1. **Fork this repository** (or copy `.github/workflows/clean-ipa.yml` into your own repo).
+2. Open the **Actions** tab of your fork and click the green button to enable workflows. Forks have them disabled by default.
+3. Select **Clean IPA** in the sidebar, then **Run workflow**.
 
 ## Inputs
 
@@ -47,7 +45,7 @@ dyld refuses to launch an app whose binary lists the same dylib more than once, 
 | --- | --- |
 | `ipa_url` | Direct download URL of the IPA. Share pages (Drive, Dropbox, etc.) won't work unless converted to direct links. |
 | `mode` | `report`, `dedupe`, `auto` (default) or `strip`. |
-| `strip_patterns` | `strip` mode only. Comma-separated names or globs without spaces, e.g. `Example.dylib,*Substrate*`. |
+| `strip_patterns` | `strip` mode only. Comma-separated names or globs, no spaces, e.g. `Example.dylib,*Substrate*`. |
 | `delete_orphans` | Delete removed dylib files once nothing references them. Default: on. |
 | `remove_old_signature` | Delete `_CodeSignature` folders and `embedded.mobileprovision`. Default: on. |
 
@@ -65,19 +63,27 @@ dyld refuses to launch an app whose binary lists the same dylib more than once, 
 1. Run **`report`** and read the **Summary** page of the run.
 2. Run **`auto`**, or **`strip`** with patterns if you want specific dylibs removed.
 3. Download the `clean-ipa` artifact from the bottom of the run page and unzip it to get `clean.ipa`.
-4. Sign `clean.ipa` once with your signing tool.
+4. Sign `clean.ipa` **once** with your signing tool.
 5. If you want tweaks, add them in your tool's injection step, only once.
 
-## Output
+> [!CAUTION]
+> **Don't inject a dylib the IPA already contains.** Double injection is exactly what creates the duplicate-dylib crash. After cleaning, add a tweak only if the cleaned IPA doesn't already have it.
 
-- The run **Summary** lists every change made.
+> [!NOTE]
+> **Pre-patched IPAs are often meant to be signed as-is.** If a build already launches, leave it alone. Stripping a tweak's references also removes that tweak's features. When unsure, `report` changes nothing.
+
+## Reading the output
+
+- The run **Summary** lists every change, per binary. References can show up in the main binary and in app extensions, so check each line.
 - The **Verify with otool** step prints the remaining non-system dylibs in the main binary and any duplicates.
 - A green run means no duplicate references remain in any binary.
 
+
 ## Notes and limitations
 
-- Load commands are edited in place, which invalidates the existing code signature. Re-sign the result.
+- Load commands are edited in place, which invalidates the existing code signature. Re-sign the ipa.
 - Removing a dylib reference removes whatever behavior that library provided. Review the `report` output before stripping.
+- Weak references (`LC_LOAD_WEAK_DYLIB`) to missing files are left alone by `auto`, because dyld tolerates them. Use `strip` with a pattern to remove them.
 - Missing-file detection checks common bundle locations (`Frameworks/`, the app root, the binary's own directory, and extension-relative paths). Unusual layouts may be misdetected.
 - 32-bit slices and big-endian Mach-O files are unsupported.
 - The tool changes load commands only. It doesn't alter code, entitlements or resources.
