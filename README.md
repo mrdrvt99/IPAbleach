@@ -1,97 +1,164 @@
 # IPAbleach
 
-A GitHub Actions workflow that repairs dylib load-command problems in iOS IPA files: duplicate references and references to files that are no longer in the bundle. These are what make an already-patched app crash at launch after re-signing.
+IPAbleach is a GitHub Actions-based utility designed to inspect, clean, and repair Mach-O dependencies inside pre-patched iOS IPA files.
 
-It runs on a GitHub-hosted macOS runner, edits Mach-O load commands directly in pure Python (no third-party dependencies), and uploads the cleaned IPA as a build artifact.
-
-> [!IMPORTANT]
-> **For pre-patched IPAs only.** Tweaked builds from other sources can contain duplicate or broken dylib references that crash the app after re-signing.
+It helps identify and resolve common dependency issues, including duplicate dylib load commands, missing library references, and unnecessary injected dylibs that may lead to compatibility issues or application crashes.
 
 ## Features
 
-- **Report mode** lists every non-system dylib reference and flags duplicates and references to missing files.
-- **Duplicate removal** keeps one reference per dylib.
-- **Dangling reference removal** drops load commands that point to files not present in the bundle.
-- **Pattern stripping** removes references (and the files, if orphaned) matching names or globs you choose.
-- Works on the main executable, app extensions, frameworks and embedded dylibs, including fat binaries.
-- Warns when the main binary is still FairPlay-encrypted.
-- Fails the job if duplicates remain after cleaning.
+- **Dependency Scanning** — Scan Mach-O binaries throughout an IPA.
+- **Duplicate Detection** — Identify and remove duplicate dylib load commands.
+- **Missing Dependency Detection** — Find references to missing non-weak dylibs.
+- **Dependency Cleanup** — Remove dangling non-weak dylib references.
+- **Selective Dylib Stripping** — Remove selected dylib references using filename patterns.
+- **Orphan Detection** — Identify and optionally delete dylib files left unused after stripping.
+- **Universal Binary Support** — Process supported thin and universal Mach-O binaries.
+- **Bundle-Wide Scanning** — Inspect application executables, frameworks, extensions, and embedded dylibs.
+- **Post-Repair Verification** — Recheck modified binaries for duplicate and missing references.
+- **GitHub Actions Reports** — Generate a cleaning report directly from your workflow.
 
-## Background
+### Usage
 
-dyld refuses to launch an app whose binary lists the same dylib more than once, and it aborts if a referenced dylib can't be found. Both usually come from an IPA being patched more than once, from injected files being deleted without removing their load commands, or from injecting a tweak into a build that already contains it.
+1. Fork this repository.
+2. Navigate to the **Actions** tab.
+3. Select **Clean IPA**.
+4. Click **Run workflow**.
+5. Provide the required workflow inputs.
+6. Choose your preferred cleaning mode.
+7. Start the workflow.
+8. Download the processed IPA from the workflow artifacts.
 
-| Termination reason in the crash log | Meaning | Mode that addresses it |
-| --- | --- | --- |
-| `duplicate linked dylib '<path>'` | The same dylib appears twice in the load commands | `dedupe` |
-| `Library not loaded: <path>` | A referenced dylib file isn't in the bundle | `auto` |
-| (no crash, unwanted embedded tweak) | You want specific dylibs gone | `strip` |
-
-## Not covered
-
-- Decrypting FairPlay-protected binaries.
-- Entitlement, provisioning or certificate problems.
-- Re-signing. Sign the output with your own tool and credentials.
-
-## Setup
-
-1. **Fork this repository** (or copy `.github/workflows/clean-ipa.yml` into your own repo).
-2. Open the **Actions** tab of your fork and click the green button to enable workflows. Forks have them disabled by default.
-3. Select **Clean IPA** in the sidebar, then **Run workflow**.
-
-## Inputs
+### Workflow Inputs
 
 | Input | Description |
-| --- | --- |
-| `ipa_url` | Direct download URL of the IPA. Share pages (Drive, Dropbox, etc.) won't work unless converted to direct links. |
-| `mode` | `report`, `dedupe`, `auto` (default) or `strip`. |
-| `strip_patterns` | `strip` mode only. Comma-separated names or globs, no spaces, e.g. `Example.dylib,*Substrate*`. |
-| `delete_orphans` | Delete removed dylib files once nothing references them. Default: on. |
-| `remove_old_signature` | Delete `_CodeSignature` folders and `embedded.mobileprovision`. Default: on. |
+|---|---|
+| `ipa_url` | Direct download URL of the IPA file. |
+| `mode` | Selects the cleaning mode. |
+| `strip_patterns` | Comma-separated dylib filename patterns used in Strip mode. |
+| `delete_orphans` | Deletes stripped dylib files that are no longer referenced. |
+| `remove_old_signature` | Removes `_CodeSignature` directories and `embedded.mobileprovision`. |
 
-## Modes
+**Important:** The `ipa_url` input must point directly to an IPA download. Website sharing pages and indirect download pages are not supported.
 
-| Mode | Changes the IPA | Behavior |
-| --- | --- | --- |
-| `report` | No | Lists non-system dylib references in the main binary and extensions, plus problem entries in other binaries, flagged `DUPLICATE` or `FILE MISSING`. |
-| `dedupe` | Yes | Keeps one reference for each repeated dylib. |
-| `auto` | Yes | `dedupe`, plus removes non-weak references whose files are missing from the bundle. `libswift*` and weak links are left alone. |
-| `strip` | Yes | `auto`, plus removes every reference matching `strip_patterns`. |
+## Cleaning Modes
 
-## Usage
+IPAbleach provides five cleaning modes, each designed for a different level of dependency inspection and modification.
 
-1. Run **`report`** and read the **Summary** page of the run.
-2. Run **`auto`**, or **`strip`** with patterns if you want specific dylibs removed.
-3. Download the `clean-ipa` artifact from the bottom of the run page and unzip it to get `clean.ipa`.
-4. Sign `clean.ipa` **once** with your signing tool.
-5. If you want tweaks, add them in your tool's injection step, only once.
+### 1. Report
 
-> [!CAUTION]
-> **Don't inject a dylib the IPA already contains.** Double injection is exactly what creates the duplicate-dylib crash. After cleaning, add a tweak only if the cleaned IPA doesn't already have it.
+Performs a read-only inspection of the IPA without modifying its contents.
 
-> [!NOTE]
-> **Pre-patched IPAs are often meant to be signed as-is.** If a build already launches, leave it alone. Stripping a tweak's references also removes that tweak's features. When unsure, `report` changes nothing.
+Reports:
+- Duplicate dylib load commands.
+- Missing non-weak dylib dependencies.
+- Dependency information for the main executable and application extensions.
 
-## Reading the output
+Use this mode when you want to inspect an IPA before making any changes.
 
-- The run **Summary** lists every change, per binary. References can show up in the main binary and in app extensions, so check each line.
-- The **Verify with otool** step prints the remaining non-system dylibs in the main binary and any duplicates.
-- A green run means no duplicate references remain in any binary.
+### 2. Dedupe
 
+Identifies and removes duplicate dylib load commands.
 
-## Notes and limitations
+This mode is useful when an application contains repeated references to the same dynamic library.
 
-- Load commands are edited in place, which invalidates the existing code signature. Re-sign the ipa.
-- Removing a dylib reference removes whatever behavior that library provided. Review the `report` output before stripping.
-- Weak references (`LC_LOAD_WEAK_DYLIB`) to missing files are left alone by `auto`, because dyld tolerates them. Use `strip` with a pattern to remove them.
-- Missing-file detection checks common bundle locations (`Frameworks/`, the app root, the binary's own directory, and extension-relative paths). Unusual layouts may be misdetected.
-- 32-bit slices and big-endian Mach-O files are unsupported.
-- The tool changes load commands only. It doesn't alter code, entitlements or resources.
+### 3. Auto
 
-## Alternative
+Automatically performs common dependency cleanup operations:
 
-[zsign](https://github.com/zhlynn/zsign) can remove dylibs while signing using repeated `-D` options, and requires your own certificate and provisioning profile. It has no reporting or automatic duplicate detection.
+- Removes duplicate dylib references.
+- Removes references to missing non-weak dylibs.
+- Preserves weak dylib references.
 
-## Disclaimer
+A straightforward option for automated dependency cleanup.
 
-Use this only on IPAs you own or are licensed to modify. Modifying third-party software may violate its terms of service or applicable law. The software is provided as-is, without warranty.
+### 4. Repair
+
+Performs automatic dependency cleanup followed by additional verification.
+
+Operations include:
+- Removing duplicate dylib references.
+- Removing references to missing non-weak dylibs.
+- Rescanning modified Mach-O binaries.
+- Checking for remaining duplicate references.
+- Checking for remaining missing non-weak references.
+- Reporting verification errors.
+
+**Verification matters:** The workflow fails if remaining dependency problems are detected during verification.
+
+Repair focuses on cleaning and validating existing dependency references. It does not guarantee that every application crash or compatibility issue will be resolved.
+
+### 5. Strip
+
+Combines automatic dependency cleanup with selective removal of dylib references matching user-defined filename patterns.
+
+Example patterns:
+
+```text
+Substrate.dylib,Substrate2.dylib,*Example*
+```
+
+When `delete_orphans` is enabled, dylib files that are no longer referenced after stripping are also removed.
+
+**Warning:** Removing required libraries can break application functionality. Use this mode carefully and review the selected patterns before running the workflow.
+
+## Dependency Handling
+
+IPAbleach analyzes Mach-O dylib load commands and checks library references against common application bundle locations.
+
+It recognizes common dependency path formats:
+
+- `@rpath`
+- `@loader_path`
+- `@executable_path`
+- Absolute system library paths
+
+### Dependency Handling Rules
+
+- Missing non-weak dylib references can be removed.
+- Missing weak dylib references are preserved.
+- System libraries under `/usr/lib` and `/System` are excluded from missing-library cleanup.
+
+**Known limitation:** IPAbleach does not implement Apple's complete dynamic loader resolution behavior. In particular, not all possible `LC_RPATH` resolution scenarios are supported.
+
+As a result, dependency resolution and verification are subject to the limitations of the current path-resolution implementation.
+
+## Mach-O Support
+
+IPAbleach supports scanning supported thin and universal Mach-O binaries throughout an iOS application bundle.
+
+Scanned components include:
+
+- Main application executables.
+- Frameworks.
+- Embedded dylibs.
+- App extensions.
+
+Malformed or unsupported Mach-O files may not be repairable.
+
+## Code Signing
+
+Modifying Mach-O load commands changes binary contents and invalidates existing code signatures.
+
+When `remove_old_signature` is enabled, IPAbleach removes:
+
+- `_CodeSignature` directories.
+- `embedded.mobileprovision` files.
+
+**Important:** The resulting IPA must be signed again before installation.
+
+IPAbleach does not:
+- Decrypt FairPlay-encrypted applications.
+- Automatically re-sign IPA files.
+
+## Limitations
+
+IPAbleach is designed specifically for Mach-O dependency inspection and cleanup. It is not a universal iOS application repair tool.
+
+Current limitations include:
+
+- No FairPlay decryption.
+- No automatic application re-signing.
+- Incomplete `LC_RPATH` dynamic-loader resolution.
+- No guarantee that every missing dependency can be safely removed.
+- No repair support for arbitrary malformed Mach-O binaries.
+- Dependency verification is limited by the existing path-resolution implementation.

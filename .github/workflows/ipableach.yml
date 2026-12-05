@@ -7,13 +7,14 @@ on:
         description: "Direct download URL to the IPA"
         required: true
       mode:
-        description: "report = list only | dedupe = fix duplicate refs | auto = dedupe + remove refs to missing files | strip = auto + remove strip_patterns"
+        description: "report = list only | dedupe = fix duplicate refs | auto = dedupe + remove refs to missing files | repair = auto + dependency verification | strip = auto + remove strip_patterns"
         type: choice
         default: auto
         options:
           - report
           - dedupe
           - auto
+          - repair
           - strip
       strip_patterns:
         description: "strip mode only. Comma-separated, e.g. Substrate.dylib,Substrate2.dylib or *Substrate*"
@@ -35,6 +36,7 @@ jobs:
   clean:
     runs-on: xcode-27
     timeout-minutes: 30
+
     steps:
       - name: Hide sensitive inputs
         uses: levibostian/action-hide-sensitive-inputs@v1
@@ -47,11 +49,13 @@ jobs:
         run: |
           curl -fL --retry 3 --retry-delay 2 -o app.ipa "$IPA_URL"
           ls -lh app.ipa
+
           if ! unzip -tq app.ipa >/dev/null 2>&1; then
             echo "::error::Downloaded file is not a valid zip/IPA. The URL must be a DIRECT download link (not a Drive/Dropbox share page)."
             file app.ipa
             exit 1
           fi
+
           if ! unzip -Z1 app.ipa | grep -q '^Payload/[^/]*\.app/'; then
             echo "::error::No Payload/*.app found inside the file. Is this really an IPA?"
             exit 1
@@ -88,7 +92,11 @@ jobs:
 
           def matches(n):
               low, base = n.lower(), os.path.basename(n).lower()
-              return any(fnmatch.fnmatchcase(low, p.lower()) or fnmatch.fnmatchcase(base, p.lower()) for p in patterns)
+              return any(
+                  fnmatch.fnmatchcase(low, p.lower())
+                  or fnmatch.fnmatchcase(base, p.lower())
+                  for p in patterns
+              )
 
           def is_macho_file(p):
               try:
@@ -96,12 +104,16 @@ jobs:
                       head = fh.read(8)
               except OSError:
                   return False
+
               if len(head) < 8:
                   return False
+
               if struct.unpack("<I", head[:4])[0] in (0xFEEDFACF, 0xFEEDFACE):
                   return True
+
               if struct.unpack(">I", head[:4])[0] in (0xCAFEBABE, 0xCAFEBABF):
                   return 0 < struct.unpack(">I", head[4:8])[0] < 20
+
               return False
 
           def macho_files():
@@ -117,9 +129,11 @@ jobs:
 
           def slices(buf):
               be = struct.unpack_from(">I", buf, 0)[0]
+
               if be in (0xCAFEBABE, 0xCAFEBABF):
                   is64 = be == 0xCAFEBABF
                   n = struct.unpack_from(">I", buf, 4)[0]
+
                   for i in range(n):
                       if is64:
                           yield struct.unpack_from(">Q", buf, 8 + i * 32 + 8)[0]
@@ -130,168 +144,298 @@ jobs:
 
           def read_cmds(buf, base):
               magic = struct.unpack_from("<I", buf, base)[0]
+
               if magic not in (0xFEEDFACF, 0xFEEDFACE):
                   raise ValueError("unsupported slice magic %#x" % magic)
+
               hsz = 32 if magic == 0xFEEDFACF else 28
               ncmds, sizeofcmds = struct.unpack_from("<II", buf, base + 16)
+
               cmds, off = [], base + hsz
+
               for _ in range(ncmds):
                   cmd, size = struct.unpack_from("<II", buf, off)
+
                   if size < 8:
                       raise ValueError("corrupt load command")
+
                   cmds.append((cmd, off, size))
                   off += size
+
               dyl = []
+
               for i, (cmd, off, size) in enumerate(cmds):
                   if cmd in DYLIB_CMDS:
                       noff = struct.unpack_from("<I", buf, off + 8)[0]
+
                       if noff >= size:
                           continue
+
                       raw = bytes(buf[off + noff: off + size]).split(b"\0", 1)[0]
                       dyl.append((i, cmd, raw.decode("utf-8", "replace")))
+
               return hsz, sizeofcmds, cmds, dyl
 
           def rewrite(buf, base, hsz, sizeofcmds, cmds, drop_idx):
               start = base + hsz
-              blob = b"".join(bytes(buf[off:off + size]) for i, (c, off, size) in enumerate(cmds) if i not in drop_idx)
-              buf[start:start + sizeofcmds] = blob + b"\0" * (sizeofcmds - len(blob))
-              struct.pack_into("<II", buf, base + 16, len(cmds) - len(drop_idx), len(blob))
+
+              blob = b"".join(
+                  bytes(buf[off:off + size])
+                  for i, (c, off, size) in enumerate(cmds)
+                  if i not in drop_idx
+              )
+
+              if len(blob) > sizeofcmds:
+                  raise ValueError("rewritten load commands exceed available space")
+
+              buf[start:start + sizeofcmds] = (
+                  blob + b"\0" * (sizeofcmds - len(blob))
+              )
+
+              struct.pack_into(
+                  "<II",
+                  buf,
+                  base + 16,
+                  len(cmds) - len(drop_idx),
+                  len(blob)
+              )
 
           def candidates(name, binpath):
               bdir = os.path.dirname(binpath)
               fw = os.path.join(app_dir, "Frameworks")
+
               if name.startswith("@rpath/"):
                   t = name[7:]
-                  return [os.path.join(fw, t), os.path.join(app_dir, t), os.path.join(bdir, t),
-                          os.path.join(bdir, "Frameworks", t),
-                          os.path.normpath(os.path.join(bdir, "..", "Frameworks", t)),
-                          os.path.normpath(os.path.join(bdir, "..", "..", "Frameworks", t))]
+
+                  return [
+                      os.path.join(fw, t),
+                      os.path.join(app_dir, t),
+                      os.path.join(bdir, t),
+                      os.path.join(bdir, "Frameworks", t),
+                      os.path.normpath(os.path.join(bdir, "..", "Frameworks", t)),
+                      os.path.normpath(os.path.join(bdir, "..", "..", "Frameworks", t))
+                  ]
+
               if name.startswith("@executable_path/"):
                   t = name[len("@executable_path/"):]
-                  return [os.path.join(app_dir, t), os.path.join(bdir, t)]
+                  return [
+                      os.path.join(app_dir, t),
+                      os.path.join(bdir, t)
+                  ]
+
               if name.startswith("@loader_path/"):
-                  return [os.path.join(bdir, name[len("@loader_path/"):])]
+                  return [
+                      os.path.join(bdir, name[len("@loader_path/"):])
+                  ]
+
               return []
 
           def is_missing(name, binpath):
               if is_system(name):
                   return False
+
               if os.path.basename(name).startswith("libswift"):
-                  return False  # resolved from /usr/lib/swift on device
+                  return False
+
               return not any(os.path.exists(c) for c in candidates(name, binpath))
 
           def decide(dyl, binpath):
               counts = collections.Counter(n for _, _, n in dyl)
               seen, drop = set(), {}
+
               for i, cmd, name in dyl:
                   if is_system(name):
                       continue
+
                   reason = None
+
                   if mode == "strip" and matches(name):
                       reason = "stripped (pattern)"
-                  elif mode in ("auto", "strip") and cmd != WEAK and is_missing(name, binpath):
+
+                  elif mode in ("auto", "repair", "strip") and cmd != WEAK and is_missing(name, binpath):
                       reason = "removed (file not in bundle)"
+
                   elif name in seen:
                       reason = "deduped (x%d -> x1)" % counts[name]
+
                   seen.add(name)
+
                   if reason:
                       drop[i] = (name, reason)
+
               return drop
 
           lines, stripped, encrypted = [], set(), []
           files = macho_files()
+
           print("Mach-O files found:", len(files))
 
           for path in files:
               rel = os.path.relpath(path, app_dir)
+
               with open(path, "rb") as fh:
                   buf = bytearray(fh.read())
+
               changed = False
+
               for base in slices(buf):
                   try:
                       hsz, sizeofcmds, cmds, dyl = read_cmds(buf, base)
                   except Exception as e:
                       lines.append("%s: PARSE ERROR %s" % (rel, e))
                       continue
+
                   if path == main_exe:
                       for c, off, size in cmds:
                           if c in ENC_CMDS and struct.unpack_from("<I", buf, off + 16)[0] != 0:
                               encrypted.append(rel)
+
                   counts = collections.Counter(n for _, _, n in dyl)
+
                   if mode == "report":
                       is_top = path == main_exe or ".appex/" in rel
+
                       for name in dict.fromkeys(n for _, _, n in dyl):
                           if is_system(name):
                               continue
+
                           flags = []
+
                           if counts[name] > 1:
                               flags.append("DUPLICATE x%d" % counts[name])
+
                           if any(c != WEAK and n == name for _, c, n in dyl) and is_missing(name, path):
                               flags.append("FILE MISSING")
+
                           if flags or is_top:
-                              line = "%s: %s  [%s]" % (rel, name, ", ".join(flags) or "ok")
+                              line = "%s: %s  [%s]" % (
+                                  rel,
+                                  name,
+                                  ", ".join(flags) or "ok"
+                              )
+
                               if line not in lines:
                                   lines.append(line)
+
                       continue
+
                   drop = decide(dyl, path)
+
                   if drop:
                       rewrite(buf, base, hsz, sizeofcmds, cmds, set(drop))
                       changed = True
+
                       for n, r in drop.values():
                           line = "%s: %s -> %s" % (rel, n, r)
+
                           if line not in lines:
                               lines.append(line)
+
                           if r.startswith(("stripped", "removed")):
                               stripped.add(os.path.basename(n))
+
               if changed:
                   mode_bits = os.stat(path).st_mode
+
                   with open(path, "wb") as fh:
                       fh.write(buf)
+
                   os.chmod(path, mode_bits | 0o755)
 
           if del_orphans and stripped and mode != "report":
               still = set()
+
               for path in macho_files():
                   with open(path, "rb") as fh:
                       buf = bytearray(fh.read())
+
                   for base in slices(buf):
                       try:
                           for _, _, n in read_cmds(buf, base)[3]:
                               still.add(os.path.basename(n))
                       except Exception:
                           pass
+
               for dp, _, fs in os.walk(app_dir):
                   for f in fs:
                       if f in stripped and f not in still:
-                          os.remove(os.path.join(dp, f))
-                          lines.append("deleted orphan file: " + os.path.relpath(os.path.join(dp, f), app_dir))
+                          orphan = os.path.join(dp, f)
+                          os.remove(orphan)
+                          lines.append(
+                              "deleted orphan file: " +
+                              os.path.relpath(orphan, app_dir)
+                          )
 
           problems = []
+
           if mode != "report":
               for path in macho_files():
                   with open(path, "rb") as fh:
                       buf = bytearray(fh.read())
+
                   for base in slices(buf):
                       try:
                           dyl = read_cmds(buf, base)[3]
-                      except Exception:
+                      except Exception as e:
+                          if mode == "repair":
+                              problems.append(
+                                  "%s: VERIFICATION ERROR %s" %
+                                  (os.path.relpath(path, app_dir), e)
+                              )
                           continue
-                      for n, c in collections.Counter(n for _, _, n in dyl).items():
-                          if c > 1 and not is_system(n):
-                              problems.append("%s: STILL DUPLICATE %s x%d" % (os.path.relpath(path, app_dir), n, c))
+
+                      counts = collections.Counter(n for _, _, n in dyl)
+
+                      for n, count in counts.items():
+                          if count > 1 and not is_system(n):
+                              problems.append(
+                                  "%s: STILL DUPLICATE %s x%d" %
+                                  (os.path.relpath(path, app_dir), n, count)
+                              )
+
+                      if mode == "repair":
+                          for _, cmd, name in dyl:
+                              if (
+                                  cmd != WEAK
+                                  and not is_system(name)
+                                  and is_missing(name, path)
+                              ):
+                                  problems.append(
+                                      "%s: STILL MISSING %s" %
+                                      (os.path.relpath(path, app_dir), name)
+                                  )
 
           out = list(lines) or ["nothing to change/report"]
+
           if encrypted:
-              out.append("WARNING: main binary is FairPlay-encrypted (cryptid != 0). Re-signing will crash on launch; use a decrypted IPA.")
+              out.append(
+                  "WARNING: main binary is FairPlay-encrypted (cryptid != 0). "
+                  "Re-signing will crash on launch; use a decrypted IPA."
+              )
+
+          if mode == "repair":
+              out.append(
+                  "REPAIR VERIFICATION: %s" %
+                  ("FAILED" if problems else "PASSED")
+              )
+
           out += problems
           text = "\n".join(out)
+
           print(text)
+
           summary = os.environ.get("GITHUB_STEP_SUMMARY")
+
           if summary:
               with open(summary, "a") as fh:
-                  fh.write("### Clean IPA (%s)\n```\n%s\n```\n" % (mode, text))
+                  fh.write(
+                      "### Clean IPA (%s)\n```\n%s\n```\n" %
+                      (mode, text)
+                  )
+
           if problems:
               sys.exit(1)
+
           EOF
 
       - name: Run cleaner
@@ -313,10 +457,13 @@ jobs:
         run: |
           APP=$(ls -d work/Payload/*.app | head -n1)
           EXE="$APP/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
+
           echo "--- non-system dylibs in main binary ---"
           otool -L "$EXE" | tail -n +2 | awk '{print $1}' | grep -v -E '^(/usr/lib|/System)' || echo "none"
+
           echo "--- duplicates ---"
           otool -L "$EXE" | tail -n +2 | awk '{print $1}' | sort | uniq -d
+
           echo "--- end ---"
 
       - name: Rezip
