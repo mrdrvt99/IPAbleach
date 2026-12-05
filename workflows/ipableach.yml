@@ -1,0 +1,197 @@
+name: Clean IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Direct URL to the IPA"
+        required: true
+      mode:
+        description: "What to do"
+        type: choice
+        default: dedupe
+        options:
+          - report
+          - dedupe
+          - strip
+          - strip_all_injected
+      strip_patterns:
+        description: "Globs to strip, comma-separated (strip mode). e.g. *Pro.dylib,*Substrate*"
+        required: false
+        default: ""
+      delete_orphans:
+        description: "Delete stripped dylib files that nothing else references"
+        type: boolean
+        default: true
+
+jobs:
+  clean:
+    runs-on: xcode-27
+    steps:
+      - name: Download IPA
+        env:
+          IPA_URL: ${{ github.event.inputs.ipa_url }}
+        run: curl -fL -o app.ipa "$IPA_URL"
+
+      - name: Unzip
+        run: unzip -q app.ipa -d work
+
+      - name: Install LIEF
+        run: |
+          python3 -m venv venv
+          ./venv/bin/pip install lief
+
+      - name: Write cleaner script
+        run: |
+          cat > clean.py <<'EOF'
+          import os, sys, fnmatch, collections
+          import lief
+
+          try:
+              lief.logging.disable()
+          except Exception:
+              pass
+
+          app_dir, mode, patterns, delete_orphans = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "true"
+          patterns = [p.strip() for p in patterns.split(",") if p.strip()]
+
+          SYSTEM = ("/usr/lib/", "/System/")
+          INJECT_HINTS = ("substrate", "ellekit", "libhooker", "substitute")
+
+          def is_system(n):
+              return n.startswith(SYSTEM)
+
+          def looks_injected(n):
+              low = n.lower()
+              if is_system(n):
+                  return False
+              if any(h in low for h in INJECT_HINTS):
+                  return True
+              return low.endswith(".dylib") and n.startswith(("@rpath/", "@executable_path/", "@loader_path/"))
+
+          def matches(n):
+              base = os.path.basename(n)
+              return any(fnmatch.fnmatch(n, p) or fnmatch.fnmatch(base, p) for p in patterns)
+
+          def all_macho(root):
+              for dp, _, files in os.walk(root):
+                  for f in files:
+                      p = os.path.join(dp, f)
+                      if os.path.islink(p) or not os.path.isfile(p):
+                          continue
+                      try:
+                          if lief.MachO.is_macho(p):
+                              yield p
+                      except Exception:
+                          continue
+
+          def remove_all(b, name):
+              guard = 0
+              while any(l.name == name for l in b.libraries) and guard < 50:
+                  b.remove_library(name)
+                  guard += 1
+
+          main_exe = None
+          import plistlib
+          with open(os.path.join(app_dir, "Info.plist"), "rb") as fh:
+              main_exe = os.path.join(app_dir, plistlib.load(fh)["CFBundleExecutable"])
+
+          report_lines, stripped_names = [], set()
+
+          for path in all_macho(app_dir):
+              try:
+                  fat = lief.MachO.parse(path)
+              except Exception as e:
+                  print(f"skip {path}: {e}")
+                  continue
+              if fat is None:
+                  continue
+              rel = os.path.relpath(path, app_dir)
+              changed = False
+              for b in fat:
+                  counts = collections.Counter(l.name for l in b.libraries)
+                  for name, c in counts.items():
+                      if is_system(name):
+                          continue
+                      dup = c > 1
+                      if mode == "report":
+                          if dup or looks_injected(name):
+                              report_lines.append(f"{rel}: {name} x{c}{'  <-- DUPLICATE' if dup else ''}")
+                          continue
+
+                      to_strip = False
+                      if mode == "strip" and matches(name):
+                          to_strip = True
+                      if mode == "strip_all_injected" and path == main_exe and looks_injected(name):
+                          to_strip = True
+                      if mode == "strip" and matches(name):
+                          to_strip = True
+
+                      if to_strip:
+                          remove_all(b, name)
+                          stripped_names.add(os.path.basename(name))
+                          report_lines.append(f"{rel}: stripped {name} (x{c})")
+                          changed = True
+                      elif dup:
+                          remove_all(b, name)
+                          b.add_library(name)
+                          report_lines.append(f"{rel}: deduped {name} (x{c} -> x1)")
+                          changed = True
+              if changed:
+                  fat.write(path + ".tmp")
+                  os.replace(path + ".tmp", path)
+                  os.chmod(path, 0o755)
+
+          # remove orphaned files that were stripped everywhere
+          if delete_orphans and stripped_names:
+              still_ref = set()
+              for path in all_macho(app_dir):
+                  fat = lief.MachO.parse(path)
+                  if fat is None:
+                      continue
+                  for b in fat:
+                      for l in b.libraries:
+                          still_ref.add(os.path.basename(l.name))
+              for dp, _, files in os.walk(app_dir):
+                  for f in files:
+                      if f in stripped_names and f not in still_ref:
+                          os.remove(os.path.join(dp, f))
+                          report_lines.append(f"deleted orphan file: {os.path.relpath(os.path.join(dp, f), app_dir)}")
+
+          out = "\n".join(report_lines) or "nothing to report"
+          print(out)
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a") as fh:
+                  fh.write(f"### Clean IPA ({mode})\n```\n{out}\n```\n")
+          EOF
+
+      - name: Run cleaner
+        env:
+          MODE: ${{ github.event.inputs.mode }}
+          PATTERNS: ${{ github.event.inputs.strip_patterns }}
+          ORPHANS: ${{ github.event.inputs.delete_orphans }}
+        run: |
+          APP=$(ls -d work/Payload/*.app | head -n1)
+          ./venv/bin/python clean.py "$APP" "$MODE" "$PATTERNS" "$ORPHANS"
+
+      - name: Verify (duplicate references left in main binary)
+        run: |
+          APP=$(ls -d work/Payload/*.app | head -n1)
+          EXE="$APP/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
+          echo "--- non-system dylibs in main binary ---"
+          otool -L "$EXE" | tail -n +2 | awk '{print $1}' | grep -v -E '^(/usr/lib|/System)' || echo "none"
+          echo "--- duplicates ---"
+          otool -L "$EXE" | tail -n +2 | awk '{print $1}' | sort | uniq -d || true
+
+      - name: Rezip
+        if: ${{ github.event.inputs.mode != 'report' }}
+        run: |
+          cd work
+          zip -qry ../clean.ipa Payload
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ github.event.inputs.mode != 'report' }}
+        with:
+          name: clean-ipa
+          path: clean.ipa
