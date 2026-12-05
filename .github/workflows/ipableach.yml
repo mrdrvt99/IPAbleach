@@ -36,6 +36,11 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 30
     steps:
+      - name: Hide sensitive inputs
+        uses: levibostian/action-hide-sensitive-inputs@v1
+        with:
+          exclude_inputs: mode
+
       - name: Download IPA
         env:
           IPA_URL: ${{ github.event.inputs.ipa_url }}
